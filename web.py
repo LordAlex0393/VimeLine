@@ -93,6 +93,29 @@ def api_dashboard():
 
         best_day = max(daily_days, key=lambda d: daily_max[d]["val"])
         worst_day = min(daily_days, key=lambda d: daily_max[d]["val"])
+
+        # Сравнение со вчерашним днём (24 часа назад) и пиком вчерашнего дня
+        last_dt = datetime.strptime(last_update, "%Y-%m-%d %H:%M:%S")
+        yesterday_target = (last_dt - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+        yesterday_date = (last_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+
+        # Ищем ближайший замер к моменту "ровно 24 часа назад" в общей базе
+        cur.execute("SELECT timestamp, total FROM total_online WHERE timestamp <= ? ORDER BY timestamp DESC LIMIT 1", (yesterday_target,))
+        yest_row = cur.fetchone()
+        delta_now = None
+        if yest_row and (last_dt - datetime.strptime(yest_row["timestamp"], "%Y-%m-%d %H:%M:%S")).total_seconds() <= 3600:
+            diff = current_total - yest_row["total"]
+            pct = round((diff / yest_row["total"]) * 100, 1) if yest_row["total"] > 0 else 0
+            delta_now = {"diff": diff, "pct": pct}
+
+        # Сравнение сегодняшнего пика со вчерашним пиком
+        today_date = last_update[:10]
+        delta_peak = None
+        if today_date in daily_max and yesterday_date in daily_max:
+            diff_p = daily_max[today_date]["val"] - daily_max[yesterday_date]["val"]
+            pct_p = round((diff_p / daily_max[yesterday_date]["val"]) * 100, 1) if daily_max[yesterday_date]["val"] > 0 else 0
+            delta_peak = {"diff": diff_p, "pct": pct_p}
+
         # 2. Данные по режимам за выбранный период
         cur.execute(f"SELECT timestamp, mode_key, count FROM mode_online {where_sql} ORDER BY timestamp ASC", params)
         mode_rows = cur.fetchall()
@@ -103,7 +126,7 @@ def api_dashboard():
         for r in mode_rows:
             mk, ts, cnt = r["mode_key"], r["timestamp"], r["count"]
             if mk not in modes_series:
-                modes_series[mk] = [0] * len(timestamps)
+                modes_series[mk] = [0 for _ in timestamps]
             idx = time_index.get(ts)
             if idx is not None:
                 modes_series[mk][idx] = cnt
@@ -111,18 +134,24 @@ def api_dashboard():
         modes_info = []
         for mk, series in modes_series.items():
             peak_val = max(series) if series else 0
+            min_val = min(series) if series else 0
             peak_idx = series.index(peak_val) if series else 0
             avg_val = round(sum(series) / len(series), 1) if series else 0
+            curr_val = series[-1] if series else 0
+            share_pct = round((curr_val / current_total) * 100, 1) if current_total > 0 else 0
             modes_info.append({
                 "key": mk,
                 "name": get_mode_name(mk),
-                "current": series[-1] if series else 0,
+                "current": curr_val,
+                "share": share_pct,
+                "min": min_val,
                 "peak": peak_val,
                 "peak_time": timestamps[peak_idx] if timestamps else "",
                 "avg": avg_val,
                 "series": series
             })
         modes_info.sort(key=lambda x: (x["current"], x["peak"]), reverse=True)
+
 
         # 3. Тепловая карта (День недели 0..6 x Час 00..23)
         heatmap_sum = {}
@@ -147,6 +176,8 @@ def api_dashboard():
         "summary": {
             "current": current_total,
             "last_update": last_update,
+            "delta_now": delta_now,
+            "delta_peak": delta_peak,
             "peak_period": peak_period,
             "min_period": min_period,
             "avg_period": avg_period,
@@ -154,6 +185,7 @@ def api_dashboard():
             "worst_day": {"date": worst_day, "value": daily_max[worst_day]["val"], "time": daily_max[worst_day]["time"]},
             "top_mode": modes_info[0] if modes_info else {"name": "-", "current": 0}
         },
+
         "timestamps": timestamps,
         "totals": totals,
         "daily": {"days": daily_days, "values": daily_vals},
