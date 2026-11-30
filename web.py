@@ -1,4 +1,6 @@
 import os
+import re
+import time
 import sqlite3
 from datetime import datetime, timedelta
 from flask import Flask, jsonify, request, send_from_directory
@@ -7,6 +9,10 @@ app = Flask(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "vime_stats.db")
+
+# Простой кэш ответов API в памяти (ключ: (start, end), значение: (timestamp, json_response))
+API_CACHE = {}
+CACHE_TTL = 30  # секунд
 
 MODE_NAMES = {
     "lobby": "Лобби", "sololeveling": "Solo Leveling",
@@ -36,9 +42,15 @@ def get_mode_name(key):
 
 
 def get_db():
-    conn = sqlite3.connect(DB_FILE)
+    # Открываем базу строго в режиме чтения, чтобы не мешать скрипту-сборщику статистики
+    db_uri = f"file:{DB_FILE}?mode=ro"
+    conn = sqlite3.connect(db_uri, uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def is_valid_date(date_str):
+    return bool(re.match(r"^\d{4}-\d{2}-\d{2}$", date_str))
 
 
 @app.route("/api/dashboard")
@@ -48,6 +60,20 @@ def api_dashboard():
 
     start_q = request.args.get("start", "").strip()
     end_q = request.args.get("end", "").strip()
+
+    # Отсекаем некорректные даты
+    if start_q and not is_valid_date(start_q):
+        return jsonify({"error": "Неверный формат даты start"}), 400
+    if end_q and not is_valid_date(end_q):
+        return jsonify({"error": "Неверный формат даты end"}), 400
+
+    # Проверяем кэш
+    cache_key = (start_q, end_q)
+    now_ts = time.time()
+    if cache_key in API_CACHE:
+        cached_time, cached_payload = API_CACHE[cache_key]
+        if now_ts - cached_time < CACHE_TTL:
+            return jsonify(cached_payload)
 
     where_clauses = []
     params = []
@@ -73,14 +99,12 @@ def api_dashboard():
         current_total = totals[-1]
         last_update = timestamps[-1]
 
-        # Пик и минимум за выбранный период
         max_idx = totals.index(max(totals))
         min_idx = totals.index(min(totals))
         peak_period = {"value": totals[max_idx], "time": timestamps[max_idx]}
         min_period = {"value": totals[min_idx], "time": timestamps[min_idx]}
         avg_period = round(sum(totals) / len(totals))
 
-        # Дневные пики (максимум за каждый день)
         daily_max = {}
         for r in total_rows:
             day = r["timestamp"][:10]
@@ -94,12 +118,10 @@ def api_dashboard():
         best_day = max(daily_days, key=lambda d: daily_max[d]["val"])
         worst_day = min(daily_days, key=lambda d: daily_max[d]["val"])
 
-        # Сравнение со вчерашним днём (24 часа назад) и пиком вчерашнего дня
         last_dt = datetime.strptime(last_update, "%Y-%m-%d %H:%M:%S")
         yesterday_target = (last_dt - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
         yesterday_date = (last_dt - timedelta(days=1)).strftime("%Y-%m-%d")
 
-        # Ищем ближайший замер к моменту "ровно 24 часа назад" в общей базе
         cur.execute("SELECT timestamp, total FROM total_online WHERE timestamp <= ? ORDER BY timestamp DESC LIMIT 1", (yesterday_target,))
         yest_row = cur.fetchone()
         delta_now = None
@@ -108,7 +130,6 @@ def api_dashboard():
             pct = round((diff / yest_row["total"]) * 100, 1) if yest_row["total"] > 0 else 0
             delta_now = {"diff": diff, "pct": pct}
 
-        # Сравнение сегодняшнего пика со вчерашним пиком
         today_date = last_update[:10]
         delta_peak = None
         if today_date in daily_max and yesterday_date in daily_max:
@@ -116,7 +137,6 @@ def api_dashboard():
             pct_p = round((diff_p / daily_max[yesterday_date]["val"]) * 100, 1) if daily_max[yesterday_date]["val"] > 0 else 0
             delta_peak = {"diff": diff_p, "pct": pct_p}
 
-        # 2. Данные по режимам за выбранный период
         cur.execute(f"SELECT timestamp, mode_key, count FROM mode_online {where_sql} ORDER BY timestamp ASC", params)
         mode_rows = cur.fetchall()
 
@@ -152,8 +172,6 @@ def api_dashboard():
             })
         modes_info.sort(key=lambda x: (x["current"], x["peak"]), reverse=True)
 
-
-        # 3. Тепловая карта (День недели 0..6 x Час 00..23)
         heatmap_sum = {}
         heatmap_cnt = {}
         for r in total_rows:
@@ -170,8 +188,7 @@ def api_dashboard():
                 "val": round(s_val / heatmap_cnt[(wd, hr)])
             })
 
-
-    return jsonify({
+    result = {
         "empty": False,
         "summary": {
             "current": current_total,
@@ -185,13 +202,19 @@ def api_dashboard():
             "worst_day": {"date": worst_day, "value": daily_max[worst_day]["val"], "time": daily_max[worst_day]["time"]},
             "top_mode": modes_info[0] if modes_info else {"name": "-", "current": 0}
         },
-
         "timestamps": timestamps,
         "totals": totals,
         "daily": {"days": daily_days, "values": daily_vals},
         "modes": modes_info,
         "heatmap": heatmap_data
-    })
+    }
+
+    # Очищаем кэш, если накопилось много разных диапазонов дат, и сохраняем свежий ответ
+    if len(API_CACHE) > 50:
+        API_CACHE.clear()
+    API_CACHE[cache_key] = (now_ts, result)
+
+    return jsonify(result)
 
 
 @app.route("/")
@@ -201,9 +224,13 @@ def index():
 
 @app.route("/echarts.min.js")
 def serve_echarts():
-    return send_from_directory(BASE_DIR, "echarts.min.js")
+    return send_from_directory(BASE_DIR, "echarts.min.js", max_age=86400)
 
 
 if __name__ == "__main__":
-    print("Дашборд запущен в локальной сети на порту 5000")
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    print("Дашборд VimeWorld запущен на порту 5000")
+    try:
+        from waitress import serve
+        serve(app, host="0.0.0.0", port=5000, threads=8)
+    except ImportError:
+        app.run(host="0.0.0.0", port=5000, debug=False)
